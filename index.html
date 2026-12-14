@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Sterling</title>
-<meta name="claude:search" content="Sterling, app premium de registro de treino de academia com perfil próprio para cada pessoa: cadastre fichas e exercícios sem limite, marque cada exercício durante o treino e veja uma barra ganhar anilhas a cada exercício feito. Registra séries, repetições e carga, finaliza o dia e mostra dias de treino por mês contra uma meta, calendário, progressão de carga, recordes, volume e peso corporal. Parecido com um diário de musculação ou workout log, em azul-marinho com detalhes em prata.">
+<meta name="description" content="Sterling: registro de treino de academia com fichas, check por exercício, progressão de carga e métricas de evolução.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
@@ -222,9 +222,8 @@ th{color:var(--mut);font-weight:600;font-size:13.5px}
 <script>
 {
 const S={plans:{},exercises:{},sessions:{},profile:null};
-const LK='meu-treino-v1',LOCALCHOICE='meu-treino-local';
-let mode='loading',db=null,base='',armed='',selEx='',calY,calM,pendingRender=false,justDone=-1,editProfile=false;
-const chains={},charts=[];
+let mode='loading',armed='',selEx='',calY,calM,pendingRender=false,justDone=-1;
+const charts=[];
 const $=id=>document.getElementById(id);
 const app=$('app'),hero=$('hero'),statusEl=$('status'),modal=$('modal');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -246,27 +245,113 @@ const GOALS={massa:'Ganhar massa muscular',forca:'Ganhar força',gordura:'Perder
 
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('on'),2200)}
 
-/* ---------- storage ---------- */
-function loadLocal(){try{const d=JSON.parse(localStorage.getItem(LK)||'{}');for(const k of['plans','exercises','sessions'])S[k]=d[k]||{};S.profile=d.profile||null}catch(e){}}
-function saveLocal(){try{localStorage.setItem(LK,JSON.stringify(S))}catch(e){toast('Não foi possível salvar neste navegador')}}
-function queue(p,fn){chains[p]=(chains[p]||Promise.resolve()).then(fn).catch(fail)}
-function put(col,o,quiet){
-  S[col][o.id]=o;
-  if(mode==='db'){const p=base+'/lists/'+col+'/'+o.id,c=JSON.parse(JSON.stringify(o));queue(p,()=>db.doc(p).set(c))}else saveLocal();
-  if(!quiet)render();
+/* ---------- nuvem (Supabase) ---------- */
+/* A chave publicável pode ficar na página: quem protege os dados são as regras do banco. */
+const SB={url:'https://qyjeajutgmqrbsssbttv.supabase.co',key:'sb_publishable_scaADeiL1RyVVVikNIsySg_zYv6nOk2'};
+const SK='sterling-sessao',COLS=['plans','exercises','sessions'];
+const rd=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))||d}catch(_){return d}};
+const wr=(k,v)=>{try{v==null?localStorage.removeItem(k):localStorage.setItem(k,JSON.stringify(v))}catch(_){}};
+let ses=null,out={},rev=0,flushing=null,refreshing=null,saveErr='',busy=false;
+const dk=()=>'sterling-dados-'+ses.uid,ok_=()=>'sterling-fila-'+ses.uid;
+async function call(path,o={},token){
+  const r=await fetch(SB.url+path,{...o,headers:{apikey:SB.key,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(o.headers||{})}});
+  const t=await r.text();let j=null;try{j=t?JSON.parse(t):null}catch(_){}
+  if(!r.ok)throw{status:r.status,code:j&&(j.error_code||j.code)||''};
+  return j;
 }
-function del(col,id){
-  delete S[col][id];
-  if(mode==='db'){const p=base+'/lists/'+col+'/'+id;queue(p,()=>db.doc(p).delete())}else saveLocal();
-  render();
+function setSes(j){ses={at:j.access_token,rt:j.refresh_token,exp:Date.now()+(j.expires_in||3600)*1000,uid:j.user.id,email:j.user.email};wr(SK,ses)}
+async function token(){
+  if(!ses)throw{status:401};
+  if(ses.exp-60000>Date.now())return ses.at;
+  const st=rd(SK,null);if(st&&st.uid===ses.uid&&st.exp-60000>Date.now()){ses=st;return ses.at}
+  if(!refreshing)refreshing=(async()=>{
+    try{setSes(await call('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:ses.rt})}))}
+    catch(e){if(e.status>=400&&e.status<500&&e.status!==429){closeSes();gateView='login';gateMsg='Sua sessão expirou. Entre de novo para continuar.';mode='ready';render()}throw e}
+  })().finally(()=>{refreshing=null});
+  await refreshing;return ses.at;
 }
-function putProfile(o){
-  S.profile=o;
-  if(mode==='db'){const p=base+'/profile',c=JSON.parse(JSON.stringify(o));queue(p,()=>db.doc(p).set(c))}else saveLocal();
-  render();
+async function rest(q,o){return call('/rest/v1/registros'+q,o,await token())}
+function closeSes(){ses=null;wr(SK,null);out={};saveErr='';for(const k of COLS)S[k]={};S.profile=null}
+function overlay(d){for(const x of Object.values(out)){if(x.tipo==='profile')d.profile=x.dados;else if(x.dados)d[x.tipo][x.id]=x.dados;else delete d[x.tipo][x.id]}return d}
+function apply(d){for(const k of COLS)S[k]=d[k]||{};S.profile=d.profile||null}
+function cache(){if(ses)wr(dk(),S)}
+async function pull(){
+  const me=ses.uid,r0=rev,d={plans:{},exercises:{},sessions:{},profile:null};
+  for(let off=0;;off+=1000){
+    const rows=await rest('?select=tipo,id,dados&order=tipo,id&limit=1000&offset='+off);
+    for(const x of rows)if(x.tipo==='profile')d.profile=x.dados;else if(d[x.tipo])d[x.tipo][x.id]=x.dados;
+    if(rows.length<1000)break;
+  }
+  if(!ses||ses.uid!==me||rev!==r0)return;
+  apply(overlay(d));
+  if(!S.profile)putDoc('profile','eu',S.profile={name:ses.email.split('@')[0],email:ses.email,objective:'massa',goal:'12',height:'',weights:[],created:Date.now()});
+  cache();
 }
-let deviceOnly=false,viewerEmail='';
-function fail(e){if(e&&e.code==='invalid_argument'&&mode==='db'){goDevice();toast('Seus treinos serão salvos neste aparelho');return}statusEl.textContent='A última alteração não foi salva. Confira sua conexão e faça a alteração de novo.'}
+function putDoc(tipo,id,dados){rev++;out[tipo+'/'+id]={tipo,id,dados:dados?JSON.parse(JSON.stringify(dados)):null};wr(ok_(),out);cache();flush()}
+function flush(){if(!flushing&&ses)flushing=doFlush().finally(()=>{flushing=null;showSync()});return flushing||Promise.resolve()}
+async function doFlush(){
+  await 0;showSync();
+  try{
+    while(ses&&Object.keys(out).length){
+      const me=ses.uid,q=out,en=Object.entries(q).slice(0,200),up=en.filter(([,x])=>x.dados),dl=en.filter(([,x])=>!x.dados);
+      if(up.length)await rest('?on_conflict=user_id,tipo,id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(up.map(([,x])=>({user_id:me,tipo:x.tipo,id:x.id,dados:x.dados})))});
+      for(const[,x]of dl)await rest('?tipo=eq.'+x.tipo+'&id=eq.'+encodeURIComponent(x.id),{method:'DELETE',headers:{Prefer:'return=minimal'}});
+      for(const[k,x]of en)if(q[k]===x)delete q[k];
+      if(ses&&ses.uid===me)wr(ok_(),out);
+    }
+    saveErr='';
+  }catch(e){saveErr=e.status?'erro':'rede'}
+}
+function syncText(){
+  const n=Object.keys(out).length;
+  if(!n)return'Salvo na nuvem. Seus treinos aparecem em qualquer aparelho em que você entrar.';
+  if(!saveErr)return'Salvando…';
+  return(saveErr==='rede'?'Sem conexão. ':'Não foi possível salvar na nuvem agora. ')+'Suas alterações estão guardadas neste aparelho e serão enviadas automaticamente.';
+}
+function showSync(){statusEl.textContent=mode==='ready'&&entered()?syncText():''}
+async function start(){
+  out=rd(ok_(),{});const c=rd(dk(),null);
+  if(c&&c.profile){apply(overlay(c));mode='ready';render()}
+  try{await pull()}catch(e){
+    if(!ses)return;
+    if(!S.profile){gateView='login';gateMsg='Não foi possível carregar seus treinos. Confira sua conexão e tente de novo.';ses=null}
+  }
+  mode='ready';render();if(ses)flush();
+}
+async function refresh(){if(!ses||mode!=='ready'||document.hidden||modal.innerHTML)return;await flush();if(!ses||Object.keys(out).length)return;try{const b=JSON.stringify(S);await pull();if(JSON.stringify(S)!==b)render()}catch(_){}}
+document.addEventListener('visibilitychange',refresh);
+window.addEventListener('online',refresh);
+setInterval(()=>{if(ses&&Object.keys(out).length)flush()},20000);
+function authMsg(e){
+  if(!e||!e.status)return'Sem conexão com o servidor. Confira sua internet e tente de novo.';
+  if(e.code==='invalid_credentials')return'E-mail ou senha incorretos. Confira os dados ou crie seu cadastro.';
+  if(e.code==='user_already_exists'||e.code==='email_exists')return'Já existe um cadastro com este e-mail. Entre com sua senha.';
+  if(e.code==='email_not_confirmed')return'Este cadastro ainda precisa de confirmação por e-mail.';
+  if(e.code==='weak_password')return'Escolha uma senha mais forte, com pelo menos 8 caracteres.';
+  if(e.status===429)return'Muitas tentativas seguidas. Aguarde alguns minutos e tente de novo.';
+  return'Não foi possível concluir agora. Tente de novo em instantes.';
+}
+function put(col,o,quiet){S[col][o.id]=o;putDoc(col,o.id,o);if(!quiet)render()}
+function del(col,id){delete S[col][id];putDoc(col,id,null);render()}
+function putProfile(o){S.profile=o;putDoc('profile','eu',o);render()}
+function importDlg(){
+  modal.innerHTML=`<div class="ov"><form class="dlg" id="fimp" role="dialog" aria-modal="true" aria-labelledby="fit"><h2 id="fit">Importar cópia</h2><p>No outro app ou aparelho, abra o perfil e toque em Copiar cópia de segurança. Depois cole o texto aqui.</p><label>Cópia de segurança<textarea id="imp" required></textarea></label><p class="gmsg" id="impm" role="alert" hidden></p><div class="row" style="justify-content:flex-end"><button type="button" class="out" data-m="close">Cancelar</button><button class="go">Importar</button></div></form></div>`;
+  $('imp').focus();
+}
+function doImport(){
+  const bad=()=>{$('impm').textContent='Este texto não é uma cópia de segurança completa. Copie de novo e cole aqui.';$('impm').hidden=false};
+  let d;try{d=JSON.parse($('imp').value)}catch(_){return bad()}
+  if(!d||typeof d!=='object'||!COLS.every(k=>d[k]&&typeof d[k]==='object'&&!Array.isArray(d[k])))return bad();
+  let n=0;
+  for(const k of COLS)for(const x of Object.values(d[k])){
+    if(!x||typeof x.id!=='string'||!/^[\w-]{1,80}$/.test(x.id))continue;
+    if(k==='sessions'?!Array.isArray(x.items):typeof x.name!=='string')continue;
+    S[k][x.id]=x;putDoc(k,x.id,x);n++;
+  }
+  const p=d.profile;
+  if(p&&typeof p==='object'){const o={...S.profile,objective:GOALS[p.objective]?p.objective:S.profile.objective,goal:String(num(p.goal)||S.profile.goal),height:String(p.height||S.profile.height||''),weights:Array.isArray(p.weights)&&p.weights.length?p.weights.filter(w=>w&&w.d):S.profile.weights};S.profile=o;putDoc('profile','eu',o)}
+  modal.innerHTML='';location.hash='#treino';render();toast(n+' registros importados');
+}
 
 const plans=()=>Object.values(S.plans).sort((a,b)=>(a.order??0)-(b.order??0)||String(a.name).localeCompare(b.name));
 const exList=()=>Object.values(S.exercises).sort((a,b)=>(a.order??0)-(b.order??0));
@@ -307,9 +392,9 @@ function render(){
   pendingRender=false;charts.length=0;
   const ok=mode!=='loading'&&entered();
   for(const id of['ntop','nbot','av'])$(id).hidden=!ok;
-  statusEl.textContent=mode==='db'?(viewerEmail?'Conectado como '+viewerEmail+'. Só você vê estes dados.':'Salvo na sua conta. Só você vê estes dados.'):mode==='local'?(deviceOnly?'Seus treinos ficam salvos neste aparelho e navegador. Para guardar na nuvem e ver em outros aparelhos, peça um convite de colaborador a quem compartilhou o app.':'Salvo só neste aparelho.'):'';
+  statusEl.textContent=ok?syncText():'';
   if(mode==='loading'){hero.innerHTML='';app.innerHTML='<p class="status">Carregando seus treinos…</p>';return}
-  if(!ok){hero.innerHTML=vGate();app.innerHTML='';statusEl.textContent='';const f=hero.querySelector('[autofocus]');if(f)f.focus();return}
+  if(!ok){hero.innerHTML=vGate();app.innerHTML='';const f=hero.querySelector('[autofocus]');if(f)f.focus();return}
   $('av').textContent=initials(S.profile.name);
   const v=view();
   for(const l of document.querySelectorAll('nav a'))l.getAttribute('href')==='#'+v?l.setAttribute('aria-current','page'):l.removeAttribute('aria-current');
@@ -320,28 +405,24 @@ function render(){
 document.addEventListener('focusout',()=>setTimeout(()=>{if(pendingRender)render()},0));
 
 /* ---------- gate: login & signup ---------- */
-let gateView='home',gateMsg='',memEnt='';
-const ENT='sterling-entrada';
+let gateView='home',gateMsg='';
 const normE=s=>String(s||'').trim().toLowerCase();
-function regEmail(){return normE(S.profile&&(S.profile.email||viewerEmail))}
-function getEnt(){try{return localStorage.getItem(ENT)||memEnt}catch(_){return memEnt}}
-function setEnt(e){memEnt=e;try{e?localStorage.setItem(ENT,e):localStorage.removeItem(ENT)}catch(_){}}
-function entered(){const r=regEmail();return!!r&&getEnt()===r}
+function entered(){return!!ses&&!!S.profile}
 function vGate(){
   const msg=gateMsg?`<p class="gmsg" role="alert">${esc(gateMsg)}</p>`:'';
-  if(gateView==='login')return`<div class="gate"><div class="wrap in"><div><h1>Entrar</h1><p>Digite o e-mail do seu cadastro para acessar seus treinos.</p>${barbell(5,5,false)}</div>
-  <form id="flogin"><label>E-mail<input id="lem" type="email" autocomplete="email" inputmode="email" required autofocus placeholder="voce@email.com"></label>${msg}<button class="go" style="font-size:18px">Entrar</button><div class="row" style="justify-content:space-between;align-items:center"><button type="button" class="out" data-a="g-home">Voltar</button><button type="button" class="lnk" data-a="g-signup">Ainda não tenho cadastro</button></div></form></div></div>`;
+  if(gateView==='login')return`<div class="gate"><div class="wrap in"><div><h1>Entrar</h1><p>Use o e-mail e a senha do seu cadastro para acessar seus treinos em qualquer aparelho.</p>${barbell(5,5,false)}</div>
+  <form id="flogin"><label>E-mail<input id="lem" type="email" autocomplete="email" inputmode="email" required autofocus placeholder="voce@email.com"></label><label>Senha<input id="lpw" type="password" autocomplete="current-password" required></label>${msg}<button class="go" style="font-size:18px">Entrar</button><div class="row" style="justify-content:space-between;align-items:center"><button type="button" class="out" data-a="g-home">Voltar</button><button type="button" class="lnk" data-a="g-signup">Ainda não tenho cadastro</button></div></form></div></div>`;
   if(gateView==='signup')return`<div class="gate"><div class="wrap in"><div><h1>Criar cadastro</h1><p>Leva meio minuto. A meta de dias por mês aparece no início e nas métricas, e o peso entra no seu gráfico de evolução.</p>${barbell(3,6,false)}</div>
-  <form id="fsign">${profFields(null)}${msg}<button class="go" style="font-size:18px">Criar cadastro</button><div class="row" style="justify-content:space-between;align-items:center"><button type="button" class="out" data-a="g-home">Voltar</button><button type="button" class="lnk" data-a="g-login">Já tenho cadastro</button></div></form></div></div>`;
+  <form id="fsign">${profFields(null)}<label>Crie uma senha (mínimo de 8 caracteres)<input id="spw" type="password" autocomplete="new-password" required minlength="8"></label>${msg}<button class="go" style="font-size:18px">Criar cadastro</button><div class="row" style="justify-content:space-between;align-items:center"><button type="button" class="out" data-a="g-home">Voltar</button><button type="button" class="lnk" data-a="g-login">Já tenho cadastro</button></div></form></div></div>`;
   return`<div class="gate"><div class="wrap in"><div>${barbell(5,5,false)}</div><div><h1>Bem-vindo ao Sterling</h1>
-  <p>Registre suas fichas, cargas e evolução, sem limite de exercícios. Cada pessoa tem o próprio cadastro, que só ela vê.</p>
+  <p>Registre suas fichas, cargas e evolução, sem limite de exercícios. Cada pessoa tem o próprio cadastro.</p>
   <div class="row" style="margin-top:24px"><button class="go" data-a="g-login" style="font-size:18px;padding-inline:32px">Entrar</button><button class="out" data-a="g-signup" style="font-size:18px">Criar cadastro</button></div>
   </div></div></div>`;
 }
 function profFields(p){
   p=p||{};
   return`<label>Nome<input id="pfn" autocomplete="name" required maxlength="40" value="${esc(p.name||'')}" placeholder="Seu nome"></label>
-  <label>E-mail<input id="pfe" type="email" autocomplete="email" inputmode="email" required value="${esc(p.email||'')}" placeholder="voce@email.com"></label>
+  <label>E-mail<input id="pfe" type="email" autocomplete="email" inputmode="email" required value="${esc(p.email||'')}"${p.email?' readonly':''} placeholder="voce@email.com"></label>
   <label>Objetivo<select id="pfg">${Object.entries(GOALS).map(([k,v])=>`<option value="${k}"${p.objective===k?' selected':''}>${v}</option>`).join('')}</select></label>
   <div class="g2"><label>Peso atual (kg)<input id="pfw" inputmode="decimal" value="${esc(p.weights?.length?p.weights[p.weights.length-1].kg:'')}" placeholder="70"></label><label>Altura (cm)<input id="pfh" inputmode="numeric" value="${esc(p.height||'')}" placeholder="170"></label></div>
   <label>Meta de dias de treino por mês<input id="pfd" inputmode="numeric" value="${esc(p.goal||12)}"></label>`;
@@ -354,6 +435,7 @@ function readProfile(prev){
   if(w>0&&(!last||num(last.kg)!==w)){if(last&&last.d===today())ws[ws.length-1]={d:today(),kg:String(w)};else ws.push({d:today(),kg:String(w)})}
   p.weights=ws;p.updated=Date.now();return p;
 }
+function enter(){gateMsg='';location.hash='#treino';render();window.scrollTo(0,0);toast('Olá, '+first(S.profile.name))}
 
 /* ---------- views ---------- */
 function vTreino(){
@@ -464,8 +546,8 @@ function vPerfil(){
   return{hero:`<div class="hero"><div class="wrap" style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><span class="av" style="width:72px;height:72px;font-size:26px">${esc(initials(p.name))}</span><div><h1>${esc(p.name)}</h1><p class="mut">${esc(GOALS[p.objective]||'')}${p.height?', '+esc(p.height)+' cm':''}${ws.length?', '+nf(num(ws[ws.length-1].kg))+' kg':''}</p></div></div></div>`,
   body:`<section class="two"><form id="fprof" class="card" style="background:var(--sf)"><h3>Seu perfil</h3>${profFields(p)}<button class="pri">Salvar perfil</button></form>
   <div><h3>Registro de peso</h3>${ws.length?`<div class="scroll"><table><thead><tr><th>Data</th><th>Peso</th><th></th></tr></thead><tbody>${[...ws].reverse().slice(0,12).map(w=>`<tr><td>${fd(w.d)}</td><td>${nf(num(w.kg))} kg</td><td style="text-align:right"><button class="ic" data-a="delw" data-d="${esc(w.d)}" aria-label="Apagar registro de ${fds(w.d)}"><svg width="16" height="16" viewBox="0 0 18 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 4l10 10M14 4L4 14"/></svg></button></td></tr>`).join('')}</tbody></table></div>`:'<p class="mut" style="margin-top:6px">Nenhum peso registrado. Preencha o peso atual no perfil e salve.</p>'}
-  <h3 style="margin-top:30px">Seus dados</h3><p class="mut" style="margin-top:6px">${mode==='db'?(viewerEmail?'Seu login é reconhecido pelo e-mail '+esc(viewerEmail)+'. Só você vê estes dados, e eles aparecem em qualquer aparelho em que você entrar com esse e-mail.':'Ficam na sua conta e só você vê.'):'Estão salvos só neste aparelho e navegador.'}</p>
-  <div class="row" style="margin-top:12px"><button class="out" data-a="copy">Copiar cópia de segurança</button><button class="out" data-a="logout">Sair</button></div></div></section>`};
+  <h3 style="margin-top:30px">Seus dados</h3><p class="mut" style="margin-top:6px">Seu login é o e-mail ${esc(p.email||'')}. Seus treinos ficam na nuvem, só você acessa, e aparecem em qualquer aparelho em que você entrar.</p>
+  <div class="row" style="margin-top:12px"><button class="out" data-a="copy">Copiar cópia de segurança</button><button class="out" data-a="import">Importar cópia</button><button class="out" data-a="logout">Sair</button></div></div></section>`};
 }
 
 /* ---------- charts ---------- */
@@ -508,7 +590,7 @@ function finishDlg(){
 }
 modal.addEventListener('click',e=>{if(e.target.closest('[data-m=close]')||e.target.classList.contains('ov'))modal.innerHTML=''});
 modal.addEventListener('submit',e=>{
-  e.preventDefault();const s=active();if(!s)return;
+  e.preventDefault();if(e.target.id==='fimp'){doImport();return}const s=active();if(!s)return;
   const o={...s,status:'done',date:$('fdate').value||s.date,note:$('fnote').value.trim(),finishedAt:Date.now()};
   if($('fupd').checked)for(const i of o.items)if(i.done&&S.exercises[i.exId]){const x=S.exercises[i.exId];if(x.kg!==i.kg||x.sets!==i.sets||x.reps!==i.reps)put('exercises',{...x,kg:i.kg,sets:i.sets,reps:i.reps},true)}
   modal.innerHTML='';put('sessions',o,true);toast('Treino salvo');location.hash='#historico';render();
@@ -524,7 +606,8 @@ document.addEventListener('click',e=>{
   const b=e.target.closest('[data-a]');if(!b||modal.contains(b))return;
   const a=b.dataset.a,k=+b.dataset.i,id=b.dataset.id,s=active();
   if(a==='g-home'||a==='g-login'||a==='g-signup'){document.activeElement?.blur();gateView=a.slice(2);gateMsg='';render()}
-  else if(a==='logout'){setEnt('');gateView='home';gateMsg='';location.hash='#treino';render();window.scrollTo(0,0)}
+  else if(a==='logout'){logout()}
+  else if(a==='import')importDlg();
   else if(a==='start')startSession(id);
   else if(a==='tog'){const was=s.items[k].done;justDone=was?-1:k;setItem(k,'done',!was)}
   else if(a==='kgu'||a==='kgd'){const v=Math.max(0,num(s.items[k].kg)+(a==='kgu'?2.5:-2.5));setItem(k,'kg',String(v))}
@@ -551,20 +634,39 @@ app.addEventListener('change',e=>{
   else if(t.id==='nep')ssSet('lastPlan',t.value);
 });
 app.addEventListener('input',e=>{if(e.target.id==='q'){const q=e.target.value.toLowerCase().trim();for(const r of app.querySelectorAll('.er'))r.style.display=!q||r.dataset.name.includes(q)?'':'none'}});
-document.addEventListener('submit',e=>{
-  const f=e.target;if(modal.contains(f))return;e.preventDefault();
-  if(f.id==='flogin'){const e=normE($('lem').value);
-    if(e&&e===regEmail()){if(!S.profile.email)putProfile({...S.profile,email:e},true);setEnt(e);gateMsg='';document.activeElement?.blur();location.hash='#treino';render();toast('Olá, '+first(S.profile.name))}
-    else{document.activeElement?.blur();gateMsg=dbPending&&mode!=='db'?'Ainda estamos carregando seus dados. Aguarde alguns segundos e toque em Entrar de novo.':'Não encontramos cadastro com este e-mail. Confira o endereço ou crie seu cadastro.';render();$('lem').value=e;$('lem').focus()}}
+document.addEventListener('submit',async ev=>{
+  const f=ev.target;if(modal.contains(f))return;ev.preventDefault();
+  if(f.id==='flogin'){const em=normE($('lem').value),pw=$('lpw').value;await auth(f,'login',em,()=>call('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:em,password:pw})}))}
   else if(f.id==='fsign'){
-    if(S.profile){document.activeElement?.blur();gateMsg='Já existe um cadastro neste acesso. Entre com o e-mail cadastrado.';gateView='login';render();return}
-    const p=readProfile(null);if(p){document.activeElement?.blur();setEnt(p.email);gateMsg='';putProfile(p);location.hash='#treino';toast('Cadastro criado')}}
-  else if(f.id==='fprof'){const p=readProfile(S.profile);if(p){document.activeElement?.blur();setEnt(p.email);putProfile(p);toast('Perfil salvo')}}
+    const p=readProfile(null);if(!p)return;const pw=$('spw').value;
+    await auth(f,'signup',p.email,()=>call('/auth/v1/signup',{method:'POST',body:JSON.stringify({email:p.email,password:pw})}),p)}
+  else if(f.id==='fprof'){const p=readProfile(S.profile);if(!p)return;document.activeElement?.blur();putProfile(p);toast('Perfil salvo')}
   else if(f.id==='fp'){const i=$('np'),v=i.value.trim();if(!v)return;const id=uid();put('plans',{id,name:v,order:plans().length,created:Date.now()},true);ssSet('lastPlan',id);i.value='';i.blur();render();toast('Ficha criada')}
   else if(f.id==='fe'){const n=$('ne'),v=n.value.trim();if(!v)return;const pid=$('nep').value;
     put('exercises',{id:uid(),name:v,planId:pid,sets:$('nes').value.trim(),reps:$('ner').value.trim(),kg:String(num($('nek').value)),order:exOf(pid).length,created:Date.now()},true);
     ssSet('lastPlan',pid);$('nek').value='';n.value='';n.blur();render();$('ne')?.focus();toast('Exercício adicionado')}
 });
+
+async function auth(f,kind,em,go,prof){
+  if(busy)return;busy=true;const b=f.querySelector('.go');b.disabled=true;b.textContent=kind==='login'?'Entrando…':'Criando cadastro…';
+  let j=null,err=null;try{j=await go();if(!j.access_token)throw{status:400,code:'email_not_confirmed'}}catch(e){err=e}
+  busy=false;
+  if(err){
+    gateMsg=authMsg(err);
+    if(kind==='login'||/exists/.test(err.code||'')){document.activeElement?.blur();gateView='login';render();$('lem').value=em;$('lpw').focus()}
+    else{b.disabled=false;b.textContent='Criar cadastro';let m=f.querySelector('.gmsg');if(!m){m=document.createElement('p');m.className='gmsg';m.setAttribute('role','alert');b.before(m)}m.textContent=gateMsg;gateMsg=''}
+    return;
+  }
+  document.activeElement?.blur();setSes(j);gateMsg='';
+  if(prof){for(const k of COLS)S[k]={};out={};S.profile=prof;mode='ready';putDoc('profile','eu',prof);enter();toast('Cadastro criado')}
+  else{mode='loading';render();await start();if(entered())enter()}
+}
+async function logout(){
+  await flush();const left=Object.keys(out).length;
+  if(ses){if(!left){wr(dk(),null);wr(ok_(),null)}try{await call('/auth/v1/logout?scope=local',{method:'POST'},ses.at)}catch(_){}}
+  closeSes();gateView='home';gateMsg='';location.hash='#treino';render();window.scrollTo(0,0);
+  if(left)toast('Há alterações pendentes. Entre de novo neste aparelho para enviá-las.');
+}
 
 function loadSample(){
   const data=[['Treino A, peito e tríceps',[['Supino reto com barra',4,10,40],['Supino inclinado com halteres',3,10,16],['Crucifixo na máquina',3,12,35],['Tríceps na polia com corda',3,12,25],['Tríceps francês',3,10,12]]],
@@ -578,39 +680,9 @@ function loadSample(){
 window.addEventListener('hashchange',()=>{armed='';render();window.scrollTo(0,0)});
 
 /* ---------- boot ---------- */
-const unsubs=[];
-function goDevice(){
-  deviceOnly=true;for(const f of unsubs){try{f()}catch(_){}}unsubs.length=0;
-  if(mode==='loading'){mode='local';loadLocal()}else{mode='local';saveLocal()}
-  render();
-}
-let dbPending=!!(window.claude&&window.claude.use);
-function signedOut(){if(mode!=='loading')return;mode='local';loadLocal();render()}
-const bootTimer=setTimeout(signedOut,10000);
-(async()=>{
-  try{
-    const c=window.claude;if(!c||!c.use)throw 0;
-    const[d,u]=await Promise.all([c.use('db'),c.use('user')]);
-    if(!d||!u)throw 0;
-    const id=await u.id();if(!id)throw 0;
-    u.me().then(me=>{viewerEmail=String(me&&me.email||'');render()},()=>{});
-    let canW=null;try{canW=await Promise.race([u.can('data.write'),new Promise(r=>setTimeout(()=>r(null),4000))])}catch(_){}
-    if(canW===false){dbPending=false;clearTimeout(bootTimer);goDevice();return}
-    db=d;base='data/users/'+id;
-    const fresh={},seen=new Set(),ready=()=>{
-      if(deviceOnly)return;
-      if(seen.size===4&&mode!=='db'){for(const k of['plans','exercises','sessions'])S[k]=fresh[k];S.profile=fresh.profile;mode='db';dbPending=false;clearTimeout(bootTimer)}
-      if(mode==='db')render();
-    };
-    const onErr=()=>{dbPending=false;statusEl.textContent='Não foi possível ler seus dados agora. Feche e abra o app de novo em instantes.';render()};
-    for(const col of['plans','exercises','sessions'])unsubs.push(db.collection(base+'/lists/'+col).onSnapshot(snap=>{
-      const o={};for(const x of snap.docs){const v=JSON.parse(JSON.stringify(x.data()||{}));if(v.id)o[v.id]=v}
-      fresh[col]=o;if(mode==='db')S[col]=o;seen.add(col);ready();
-    },onErr));
-    unsubs.push(db.doc(base+'/profile').onSnapshot(snap=>{const p=snap.exists?JSON.parse(JSON.stringify(snap.data())):null;fresh.profile=p;if(mode==='db')S.profile=p;seen.add('profile');ready()},onErr));
-  }catch(e){dbPending=false;clearTimeout(bootTimer);signedOut()}
-})();
 render();
+if(!SB.url||!SB.key){mode='ready';render()}
+else{ses=rd(SK,null);if(ses)start();else{mode='ready';render()}}
 }
 </script>
 </body>
